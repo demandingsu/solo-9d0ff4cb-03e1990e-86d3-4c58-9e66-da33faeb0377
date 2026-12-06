@@ -1,15 +1,27 @@
-"""SQLite 存储层。现场记录（挪动、拍清/重拍）全部落库，不丢实况。"""
+"""SQLite 存储层。现场记录（挪动、拍清/重拍）全部落库，不丢实况。
+
+并发模型
+--------
+- 连接为自动提交模式（``isolation_level=None``），事务边界全部显式控制；
+  ``check_same_thread=False``：连接由单次请求独占使用，但 FastAPI 的依赖
+  与端点可能跑在不同线程池线程，故关闭线程亲和检查。
+- 写登记（建卷/挪动/拍清/重拍）在 :func:`immediate_tx`（BEGIN IMMEDIATE）
+  内完成“读实况 → 校验 → 写入”：事务开始即取得数据库写锁，并发登记被
+  串行化，后进入者校验到的是前一笔生效后的实况；校验失败抛异常即整体
+  回滚，实况与流水都不留痕迹。``busy_timeout`` 让后进入者排队等待而非
+  直接报 SQLITE_BUSY。
+- 读取（详情/取景快照）在 :func:`read_tx` 内完成：WAL 下同一读事务看到
+  同一时刻的一致性快照，且不阻塞现场登记。
+"""
 from __future__ import annotations
 
 import json
 import sqlite3
-import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .planner import Planner, Slot
-
-_write_lock = threading.Lock()
 
 
 def _now() -> str:
@@ -20,6 +32,8 @@ def get_conn(db_path: str | Path) -> sqlite3.Connection:
     conn = sqlite3.connect(
         str(db_path),
         timeout=30,
+        isolation_level=None,  # 自动提交；事务边界由下方上下文管理器显式控制
+        check_same_thread=False,  # 连接由单次请求独占，允许跨线程池线程使用
         detect_types=sqlite3.PARSE_DECLTYPES,
     )
     conn.row_factory = sqlite3.Row
@@ -27,6 +41,35 @@ def get_conn(db_path: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA busy_timeout = 30000")
     return conn
+
+
+@contextmanager
+def immediate_tx(conn: sqlite3.Connection):
+    """写事务：BEGIN IMMEDIATE 立即取得写锁，把并发登记串行化。
+
+    事务体内抛出的任何异常（含校验失败的 HTTPException）都会触发整体
+    回滚——实况与流水不因退回而改变；正常走出则提交生效。
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+@contextmanager
+def read_tx(conn: sqlite3.Connection):
+    """读事务：同一事务内的多次 SELECT 看到同一时刻的一致性快照（WAL）。
+
+    只读不阻塞写登记；结束时回滚即释放快照。
+    """
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        conn.execute("ROLLBACK")
 
 
 SCHEMA = """
@@ -77,7 +120,6 @@ def init_db(db_path: str | Path) -> None:
     conn = get_conn(path)
     try:
         conn.executescript(SCHEMA)
-        conn.commit()
     finally:
         conn.close()
 
@@ -88,9 +130,10 @@ def _loads(row_value: str) -> list[str]:
 
 
 def create_scroll(conn: sqlite3.Connection, payload: dict) -> int:
-    """创建长卷，含落点与每区的初始 pending 记录。调用方需保证布局已通过
-    Planner 校验（初始状态压住全部固定点）。"""
-    with _write_lock:
+    """创建长卷，含落点与每区的初始 pending 记录（自带写事务）。
+
+    调用方需保证布局已通过 Planner 校验（初始状态压住全部固定点）。"""
+    with immediate_tx(conn):
         cur = conn.execute(
             "INSERT INTO scrolls(name, regions, fixed_points, initial_occupied,"
             " occupied, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -123,7 +166,6 @@ def create_scroll(conn: sqlite3.Connection, payload: dict) -> int:
             " VALUES (?, ?, 'pending', NULL)",
             [(scroll_id, r) for r in payload["regions"]],
         )
-        conn.commit()
         return scroll_id
 
 
@@ -214,21 +256,24 @@ def append_move(
     new_occupied: list[str],
     note: str | None,
 ) -> dict:
-    with _write_lock:
-        next_seq = conn.execute(
-            "SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM moves WHERE scroll_id = ?",
-            (scroll_id,),
-        ).fetchone()["n"]
-        conn.execute(
-            "INSERT INTO moves(scroll_id, seq, from_slot, to_slot, note, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
-            (scroll_id, next_seq, from_slot, to_slot, note, _now()),
-        )
-        conn.execute(
-            "UPDATE scrolls SET occupied = ? WHERE id = ?",
-            (json.dumps(new_occupied, ensure_ascii=False), scroll_id),
-        )
-        conn.commit()
+    """追加一笔挪动流水并同步当前在位落点。
+
+    必须在 ``immediate_tx`` 内调用：校验（基于同一事务内读到的实况）与
+    写入要么一起生效，要么随回滚一起撤销。
+    """
+    next_seq = conn.execute(
+        "SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM moves WHERE scroll_id = ?",
+        (scroll_id,),
+    ).fetchone()["n"]
+    conn.execute(
+        "INSERT INTO moves(scroll_id, seq, from_slot, to_slot, note, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (scroll_id, next_seq, from_slot, to_slot, note, _now()),
+    )
+    conn.execute(
+        "UPDATE scrolls SET occupied = ? WHERE id = ?",
+        (json.dumps(new_occupied, ensure_ascii=False), scroll_id),
+    )
     row = conn.execute(
         "SELECT * FROM moves WHERE scroll_id = ? AND seq = ?",
         (scroll_id, next_seq),
@@ -239,13 +284,12 @@ def append_move(
 def set_shot_status(
     conn: sqlite3.Connection, scroll_id: int, region: str, status: str
 ) -> dict:
-    with _write_lock:
-        conn.execute(
-            "UPDATE shots SET status = ?, updated_at = ?"
-            " WHERE scroll_id = ? AND region = ?",
-            (status, _now(), scroll_id, region),
-        )
-        conn.commit()
+    """更新某区拍清状态。必须在 ``immediate_tx`` 内调用（同 append_move）。"""
+    conn.execute(
+        "UPDATE shots SET status = ?, updated_at = ?"
+        " WHERE scroll_id = ? AND region = ?",
+        (status, _now(), scroll_id, region),
+    )
     row = conn.execute(
         "SELECT region, status, updated_at FROM shots"
         " WHERE scroll_id = ? AND region = ?",

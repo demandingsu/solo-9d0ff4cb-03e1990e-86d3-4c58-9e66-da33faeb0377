@@ -100,6 +100,7 @@ class ScrollOut(BaseModel):
     regions: list[str]
     fixed_points: list[str]
     slots: list[SlotOut]
+    initial_occupied: list[str]
     occupied: list[str]
     shots: list[ShotOut]
     created_at: str

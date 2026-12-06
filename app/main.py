@@ -2,7 +2,9 @@
 
 - 长卷/落点/固定点建模，现场挪动与拍清记录落 SQLite
 - BFS 输出最少挪动方案；按当前实况重新规划，拍不齐报无解且不改动实况
-- 不合规登记（拿起即失压、挪到占用落点、遮挡时登记拍清等）一律退回
+- 现场登记（挪动/拍清/重拍）在写事务内完成“读实况 → 校验 → 入账”：
+  并发登记被串行化，不合规登记退回时实况与流水都不变
+- 取景/详情读取同一时刻的一致性快照；求解期间现场仍可登记
 """
 from __future__ import annotations
 
@@ -155,6 +157,7 @@ def _scroll_out(data: dict) -> dict:
             ).model_dump()
             for s in data["slots"]
         ],
+        "initial_occupied": data["initial_occupied"],
         "occupied": data["occupied"],
         "shots": [ShotOut(**s).model_dump() for s in data["shots"]],
         "created_at": data["created_at"],
@@ -200,7 +203,8 @@ def list_scrolls(conn=Depends(get_db)) -> list[dict]:
     summary="查看长卷布局、当前压条与拍清实况",
 )
 def read_scroll(scroll_id: int, conn=Depends(get_db)) -> dict:
-    data = db.get_scroll(conn, scroll_id)
+    with db.read_tx(conn):  # 布局、在位落点、拍清记录取同一时刻的快照
+        data = db.get_scroll(conn, scroll_id)
     if data is None:
         raise HTTPException(404, "长卷不存在")
     return _scroll_out(data)
@@ -213,8 +217,14 @@ def read_scroll(scroll_id: int, conn=Depends(get_db)) -> dict:
     summary="按当前压条与拍清记录重新出最少挪动方案",
 )
 def get_plan(scroll_id: int, conn=Depends(get_db)) -> dict:
-    planner, data = _require_scroll(db.load_planner(conn, scroll_id))
-    occupied_mask, cleared_mask = db.current_masks(conn, scroll_id, planner)
+    # 同一读事务内取在位落点与拍清状态：取景用的是同一时刻的快照。
+    # 快照取出后即释放读事务，BFS 求解期间现场仍可正常登记。
+    with db.read_tx(conn):
+        planner_data = db.load_planner(conn, scroll_id)
+        if planner_data is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "长卷不存在")
+        planner, _ = planner_data
+        occupied_mask, cleared_mask = db.current_masks(conn, scroll_id, planner)
     result = planner.solve(occupied_mask, cleared_mask)
     return {
         "scroll_id": scroll_id,
@@ -245,32 +255,36 @@ def get_plan(scroll_id: int, conn=Depends(get_db)) -> dict:
     summary="登记一次实际挪动（不合规退回，实况不改变）",
 )
 def register_move(scroll_id: int, payload: MoveRegister, conn=Depends(get_db)) -> dict:
-    planner, _ = _require_scroll(db.load_planner(conn, scroll_id))
-    occupied_mask, _ = db.current_masks(conn, scroll_id, planner)
+    # 整个“读实况 → 校验 → 入账”在同一写事务内完成：并发登记被串行化，
+    # 校验看到的是前一笔生效后的实况；校验失败抛 409 即整体回滚，
+    # 实况与流水都不因这次退回而改变。
+    with db.immediate_tx(conn):
+        planner, _ = _require_scroll(db.load_planner(conn, scroll_id))
+        occupied_mask, _ = db.current_masks(conn, scroll_id, planner)
 
-    if payload.from_slot == payload.to_slot:
-        raise HTTPException(409, "起点与落点相同，不构成挪动")
-    f_idx = planner.code_to_idx.get(payload.from_slot)
-    t_idx = planner.code_to_idx.get(payload.to_slot)
-    if f_idx is None or t_idx is None:
-        raise HTTPException(409, "起点或落点不存在")
-    if not occupied_mask & (1 << f_idx):
-        raise HTTPException(409, f"落点 {payload.from_slot} 上没有压条，无法拿起")
-    if occupied_mask & (1 << t_idx):
-        raise HTTPException(409, f"落点 {payload.to_slot} 已被压条占用，一次只能挪到空落点")
-    held = occupied_mask ^ (1 << f_idx)
-    if not planner.is_safe(held):
-        missing = planner._uncovered_points(held)
-        raise HTTPException(
-            409,
-            f"拿起 {payload.from_slot} 的压条将导致固定点失压: {missing}，登记退回",
+        if payload.from_slot == payload.to_slot:
+            raise HTTPException(409, "起点与落点相同，不构成挪动")
+        f_idx = planner.code_to_idx.get(payload.from_slot)
+        t_idx = planner.code_to_idx.get(payload.to_slot)
+        if f_idx is None or t_idx is None:
+            raise HTTPException(409, "起点或落点不存在")
+        if not occupied_mask & (1 << f_idx):
+            raise HTTPException(409, f"落点 {payload.from_slot} 上没有压条，无法拿起")
+        if occupied_mask & (1 << t_idx):
+            raise HTTPException(409, f"落点 {payload.to_slot} 已被压条占用，一次只能挪到空落点")
+        held = occupied_mask ^ (1 << f_idx)
+        if not planner.is_safe(held):
+            missing = planner._uncovered_points(held)
+            raise HTTPException(
+                409,
+                f"拿起 {payload.from_slot} 的压条将导致固定点失压: {missing}，登记退回",
+            )
+
+        new_mask = held | (1 << t_idx)
+        new_occupied = list(planner._mask_to_codes(new_mask))
+        log = db.append_move(
+            conn, scroll_id, payload.from_slot, payload.to_slot, new_occupied, payload.note
         )
-
-    new_mask = held | (1 << t_idx)
-    new_occupied = list(planner._mask_to_codes(new_mask))
-    log = db.append_move(
-        conn, scroll_id, payload.from_slot, payload.to_slot, new_occupied, payload.note
-    )
     return {
         "registered": True,
         "move": log,
@@ -286,19 +300,22 @@ def register_move(scroll_id: int, payload: MoveRegister, conn=Depends(get_db)) -
     summary="把当前露出的区登记为拍清",
 )
 def mark_cleared(scroll_id: int, payload: MarkShot, conn=Depends(get_db)) -> dict:
-    planner, data = _require_scroll(db.load_planner(conn, scroll_id))
-    if payload.region not in planner.regions:
-        raise HTTPException(404, f"待拍区 {payload.region} 不存在")
-    shot = next(s for s in data["shots"] if s["region"] == payload.region)
-    if shot["status"] == "cleared":
-        raise HTTPException(409, f"区 {payload.region} 已拍清，无需重复登记；如需返工请走重拍接口")
-    occupied_mask, _ = db.current_masks(conn, scroll_id, planner)
-    if payload.region not in planner.visible_regions(occupied_mask):
-        raise HTTPException(
-            409,
-            f"区 {payload.region} 当前被压条遮住，不能登记拍清，登记退回",
-        )
-    updated = db.set_shot_status(conn, scroll_id, payload.region, "cleared")
+    # 与挪动登记相同：校验（区存在、未拍清、当前露出）与写入同事务，
+    # 前一笔挪动若刚遮住该区，本笔校验即看到被遮实况并 409 回滚。
+    with db.immediate_tx(conn):
+        planner, data = _require_scroll(db.load_planner(conn, scroll_id))
+        if payload.region not in planner.regions:
+            raise HTTPException(404, f"待拍区 {payload.region} 不存在")
+        shot = next(s for s in data["shots"] if s["region"] == payload.region)
+        if shot["status"] == "cleared":
+            raise HTTPException(409, f"区 {payload.region} 已拍清，无需重复登记；如需返工请走重拍接口")
+        occupied_mask, _ = db.current_masks(conn, scroll_id, planner)
+        if payload.region not in planner.visible_regions(occupied_mask):
+            raise HTTPException(
+                409,
+                f"区 {payload.region} 当前被压条遮住，不能登记拍清，登记退回",
+            )
+        updated = db.set_shot_status(conn, scroll_id, payload.region, "cleared")
     return {"registered": True, "shot": updated}
 
 
@@ -309,13 +326,15 @@ def mark_cleared(scroll_id: int, payload: MarkShot, conn=Depends(get_db)) -> dic
     summary="把已拍清的区改判为重拍（重新进入待拍）",
 )
 def reset_shot(scroll_id: int, payload: MarkShot, conn=Depends(get_db)) -> dict:
-    planner, data = _require_scroll(db.load_planner(conn, scroll_id))
-    if payload.region not in planner.regions:
-        raise HTTPException(404, f"待拍区 {payload.region} 不存在")
-    shot = next(s for s in data["shots"] if s["region"] == payload.region)
-    if shot["status"] != "cleared":
-        raise HTTPException(409, f"区 {payload.region} 尚未拍清，不能改判重拍")
-    updated = db.set_shot_status(conn, scroll_id, payload.region, "pending")
+    # 改判重拍同样按生效前实况校验：校验与写入同一写事务，退回即回滚。
+    with db.immediate_tx(conn):
+        planner, data = _require_scroll(db.load_planner(conn, scroll_id))
+        if payload.region not in planner.regions:
+            raise HTTPException(404, f"待拍区 {payload.region} 不存在")
+        shot = next(s for s in data["shots"] if s["region"] == payload.region)
+        if shot["status"] != "cleared":
+            raise HTTPException(409, f"区 {payload.region} 尚未拍清，不能改判重拍")
+        updated = db.set_shot_status(conn, scroll_id, payload.region, "pending")
     return {"registered": True, "shot": updated, "note": "已改判重拍，方案将重新包含该区"}
 
 
@@ -325,9 +344,12 @@ def reset_shot(scroll_id: int, payload: MarkShot, conn=Depends(get_db)) -> dict:
     summary="查看该长卷的实际挪动流水",
 )
 def read_moves(scroll_id: int, conn=Depends(get_db)) -> list[dict]:
-    if db.get_scroll(conn, scroll_id) is None:
+    with db.read_tx(conn):  # 存在性判断与流水读取保持同一快照
+        exists = db.get_scroll(conn, scroll_id) is not None
+        moves = db.list_moves(conn, scroll_id) if exists else []
+    if not exists:
         raise HTTPException(404, "长卷不存在")
-    return db.list_moves(conn, scroll_id)
+    return moves
 
 
 @app.exception_handler(500)

@@ -16,9 +16,10 @@ app/
   schemas.py   Pydantic 请求与响应模型，含数量上限与基础校验
   main.py      FastAPI 路由、合规校验、演示数据播种
 tests/
-  test_planner.py  规划器单元测试（7 个）
-  test_api.py      API 端到端测试（8 个，基于 TestClient + 临时 SQLite）
-  http_demo.py     对真实 uvicorn 的 HTTP 演练脚本
+  test_planner.py      规划器单元测试（7 个）
+  test_api.py          API 端到端测试（8 个，基于 TestClient + 临时 SQLite）
+  test_concurrency.py  并发登记与一致性测试（6 个：交错挪动/拍清/重拍/取景）
+  http_demo.py         对真实 uvicorn 的 HTTP 演练脚本
 Dockerfile / docker-compose.yml / requirements.txt
 ```
 
@@ -54,6 +55,17 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 4. 区在没有任何在位压条遮挡时才算露出；只有露出的区才能登记拍清。
 5. 已拍清的区可改判重拍（回到 pending），方案会重新把它纳入待拍目标。
 
+### 并发与一致性
+
+6. 挪动、拍清、改判重拍都在同一写事务（BEGIN IMMEDIATE）内完成
+   "读实况 → 校验 → 入账"：两台终端同时登记时被串行化，后入账的一笔
+   按前一笔生效后的实况校验——前一笔若让它拿起失压或遮住要拍清的区，
+   后者 409 退回，实况与流水都不因退回而改变；两笔先后都合规则都入账。
+7. 流水与实况永不脱节：从初始落点（详情接口 `initial_occupied`）顺着
+   挪动流水重放，每步合规且终点等于当前在位落点。
+8. 取景（`/plan`）与详情读取同一时刻的一致性快照（WAL 读事务），
+   快照取出后求解在事务外进行，求解期间现场仍可正常登记。
+
 ### 主要接口
 
 | 方法 | 路径 | 说明 |
@@ -80,11 +92,13 @@ BFS 从当前状态出发，只展开合法挪动（拿起后仍全覆盖固定�
 
 ```bash
 pip install -r requirements.txt pytest httpx
-pytest tests/ -q                       # 15 个单元/API 测试
+pytest tests/ -q                       # 21 个单元/API/并发测试
 # 真实服务演练（先启动 uvicorn，SEED_DEMO=1）：
 python tests/http_demo.py
 ```
 
 测试重点覆盖：初始失压拒绝、BFS 最短性、拿起即失压退回、挪到占用落点退回、
 遮挡中登记拍清退回、重复拍清/重复重拍退回、改判重拍后重新规划、无解上报且
-实况保留。
+实况保留；并发场景覆盖：交错登记同一空落点只入账一笔、前一笔致后一笔失压
+409、两笔都合规则都入账且流水可重放、挪动与拍清交错等价于某种先后串行、
+重拍风暴中取景自洽、多线程混杂登记后流水重放还原实况。
