@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.py[cod]
+.pylibs/
+.venv/
+*.egg-info/
+
+# SQLite 数据与运行时
+*.db
+*.db-wal
+*.db-shm
+/data/
+
+# 测试缓存
+.pytest_cache/
